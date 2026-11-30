@@ -7,6 +7,11 @@ the robot to talk to an AI companion powered by Agora Conversational AI. Open
 your own caller website to start a separate, human-to-human Agora RTC call.
 The robot keeps its simple eyes, mouth and blink animation.
 
+**Call-audio test branch, November 30, 2026.** The candidate uses speaker
+volume 55 during human calls and 90 for AI conversations. It was flashed and
+booted on the original StackChan. The owner has yet to test a real call with
+this build, so its effect on the audio heard in the browser is still open.
+
 **Developer preview.** The project has real AI conversation and two-way human
 calling evidence. The portable instructions and packaging are new: a complete
 fresh-machine, fresh-device walkthrough still needs to pass before we label
@@ -85,10 +90,10 @@ and billing; no free-usage allowance is assumed by this recipe.
 ## Start with voice
 
 The recipe keeps head motion disabled. A battery-only startup/power issue and
-an earlier motor timeout remain under investigation. The optional battery card
-is a coarse voltage estimate, not a calibrated fuel gauge. The source baseline
-uses speaker volume 55; a later volume-90 device experiment is not the default
-or an acoustic-quality recommendation.
+an earlier motor timeout remain under investigation. The battery display estimates charge from voltage. Apply the media,
+battery and call-volume patches in order to reproduce the firmware installed
+for the November 30 listening trial. The optional HTTP experiment follows those
+three patches and runs separately from the installed trial.
 
 Useful starting points:
 

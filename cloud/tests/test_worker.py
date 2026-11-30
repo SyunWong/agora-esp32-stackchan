@@ -95,7 +95,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         entry = worker.Default()
         entry.env = SimpleNamespace(PUBLIC_ORIGIN='https://calls.example.test')
         for route, name, kind in [('/', 'caller.html', 'text/html; charset=utf-8'),
-                                  ('/stackchan.png', 'stackchan.png', 'image/png'),
+                                  ('/stackchan.5d1842ec5775.webp', 'stackchan.5d1842ec5775.webp', 'image/webp'),
                                   ('/lines.png', 'lines.png', 'image/png')]:
             def read(path):
                 self.assertEqual(path.name, name)
@@ -105,6 +105,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                     url='https://calls.example.test' + route, method='GET'))
             self.assertEqual(response.body, b'asset-content')
             self.assertEqual(response.headers['Content-Type'], kind)
+            expected_cache = ('public, max-age=31536000, immutable' if kind == 'image/webp'
+                              else 'public, max-age=3600' if kind == 'image/png' else 'no-store')
+            self.assertEqual(response.headers['Cache-Control'], expected_cache)
         response = await entry.fetch(SimpleNamespace(
             url='https://calls.example.test/private/bindings.json', method='GET'))
         self.assertEqual(response.status, 404)

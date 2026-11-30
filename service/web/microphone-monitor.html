@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>StackChan 语音诊断</title>
+<style>
+body{font:18px system-ui;max-width:720px;margin:48px auto;padding:24px;background:#f8f6f0;color:#253846}
+button{font:inherit;padding:12px 22px;margin:8px 10px 8px 0;border:0;border-radius:10px;background:#1d6866;color:white}
+button:disabled{opacity:.4}small{line-height:1.6}meter{width:220px}pre{white-space:pre-wrap;background:white;padding:18px;border-radius:12px;font-size:15px}
+.transcript-columns{display:grid;grid-template-columns:1fr 1fr;gap:18px}.transcript-columns h3{font-size:17px;line-height:1.5}.transcript-item{border-top:1px solid #d4dedb;padding-top:12px;margin-top:12px}.transcript-item pre{margin:8px 0;overflow-wrap:anywhere;white-space:pre-wrap}.transcript-meta,.transcript-empty{font-size:14px;color:#536b73}.diagnostic-section{border-bottom:1px solid #d4dedb;padding-bottom:24px;margin-bottom:30px}@media(max-width:600px){.transcript-columns{grid-template-columns:1fr}}
+</style>
+<h1>StackChan 语音诊断</h1>
+<section class="diagnostic-section" aria-labelledby="transcript-title">
+<h2 id="transcript-title">查看语音识别结果</h2>
+<p>点机器人屏幕开始 AI 对话，然后用英语说一句，例如“What is one plus one?”。这里会自动刷新识别原文，无需开启下面的声音监听。</p>
+<button id="transcript-refresh">刷新识别结果</button>
+<p id="transcript-status" role="status">正在获取当前会话…</p>
+<p><small id="transcript-provider">识别服务：等待会话信息</small><br><small id="transcript-updated">最后更新：尚未获取</small></p>
+<div class="transcript-columns">
+<section aria-labelledby="transcript-user-title"><h3 id="transcript-user-title">STT识别文字（提交给AI）</h3><div id="transcript-user"><p class="transcript-empty">等待识别结果</p></div></section>
+<section aria-labelledby="transcript-assistant-title"><h3 id="transcript-assistant-title">AI回答</h3><div id="transcript-assistant"><p class="transcript-empty">等待 AI 回答</p></div></section>
+</div>
+<p><small>文字来自云端当前会话缓存，可能稍有延迟，并非逐字中间结果。下方保留识别原文，包括空结果；页面不保存文字到本地存储，也不录音。</small></p>
+</section>
+<h2>听听 StackChan 实际收到的声音</h2>
+<p>请戴耳机。先点机器人屏幕开始 AI 对话，再点“开始监听”。随后靠近机器人正常说话，听耳机里的声音是否清楚。</p>
+<button id="start">开始监听</button><button id="stop" disabled>停止监听</button>
+<button id="resume-playback" hidden>点击恢复耳机播放</button>
+<p id="state" role="status">尚未监听</p>
+<p id="source">音源：尚未订阅</p>
+<p><meter id="level" min="-100" max="0" low="-60" high="-40" optimum="-20" value="-100"></meter> <span id="level-label">尚无音频</span></p>
+<pre id="stats">等待机器人音频</pre>
+<p><small>这里只播放机器人上传的音频，不开启电脑麦克风，不发送声音，不直接订阅 AI 的声音，也不保存录音。机器人麦克风若拾取到自己的扬声器，这部分声音仍会被听到。每次监听最长 5 分钟；停止监听不会结束机器人的 AI 对话。</small></p>
+<script>
+// Transcript polling is independent of the RTC SDK and the audio-listen button.
+(()=>{
+  'use strict';
+  const element=id=>document.getElementById(id);
+  let sessionId=null,timer=null,inFlight=null,generation=0,pageActive=true,showingResults=false,lastResultsAt='';
+  function placeholder(target,text){
+    const p=document.createElement('p');p.className='transcript-empty';p.textContent=text;
+    element(target).replaceChildren(p);
+  }
+  function clearResults(user='尚无已提交的识别文字。',assistant='尚无 AI 回答。'){
+    placeholder('transcript-user',user);placeholder('transcript-assistant',assistant);
+  }
+  function speechTime(ms){
+    if(typeof ms!=='number'||!Number.isFinite(ms)||ms<0)return '时间未提供';
+    // SDK and REST documentation differ about the timestamp origin. Preserve
+    // the value and distinguish Unix epoch milliseconds from a relative time.
+    if(ms>=1000000000000){
+      const date=new Date(ms);
+      return Number.isNaN(date.getTime())?'时间未提供':'时间：'+date.toLocaleString('zh-CN',{hour12:false});
+    }
+    const whole=Math.floor(ms),minutes=Math.floor(whole/60000);
+    return '会话内 '+String(minutes).padStart(2,'0')+':'+String(Math.floor(whole/1000)%60).padStart(2,'0')+'.'+String(whole%1000).padStart(3,'0');
+  }
+  function renderItems(items){
+    for(const role of ['user','assistant']){
+      const target=role==='user'?'transcript-user':'transcript-assistant';
+      const rows=items.filter(item=>item.role===role);
+      if(!rows.length){placeholder(target,role==='user'?'尚无已提交的识别文字。':'尚无 AI 回答。');continue;}
+      const nodes=rows.map(item=>{
+        const article=document.createElement('article');article.className='transcript-item';
+        const meta=document.createElement('div');meta.className='transcript-meta';
+        meta.textContent='记录 '+String(item.index)+' · '+speechTime(item.speechStartMs);
+        const text=document.createElement('pre');
+        // Preserve every character. Whitespace-only text is not an empty result.
+        text.textContent=item.text===''?(role==='user'?'（空识别结果）':'（空 AI 回答）'):item.text;
+        article.append(meta,text);return article;
+      });
+      element(target).replaceChildren(...nodes);
+    }
+  }
+  function renderTranscript(data){
+    if(!data||!['active','idle','error'].includes(data.status)||
+       (data.sessionId!==null&&typeof data.sessionId!=='string')||
+       !Array.isArray(data.items)||data.items.some(item=>!item||!Number.isInteger(item.index)||
+         !['user','assistant'].includes(item.role)||typeof item.text!=='string')||
+       (data.status==='active'&&!data.sessionId))throw Error('invalid_transcript');
+    if(data.sessionId&&data.sessionId!==sessionId){clearResults();showingResults=false;sessionId=data.sessionId;}
+    const provider=[data.provider,data.model,data.language].filter(value=>typeof value==='string'&&value!=='');
+    element('transcript-provider').textContent='识别服务：'+(provider.length?provider.join(' · '):'暂不可用');
+    const fallback={active:'当前会话已连接，等待云端识别结果。',idle:'请点机器人屏幕开始 AI 对话。',error:'暂时无法获取识别结果，稍后自动重试。'};
+    element('transcript-status').textContent=typeof data.message==='string'&&data.message!==''?data.message:fallback[data.status];
+    if(data.status==='idle'&&showingResults){
+      element('transcript-status').textContent='会话已结束，以下为本页已显示的上一轮结果；开始新会话后会替换。';
+      element('transcript-updated').textContent='上一轮结果最后更新：'+lastResultsAt;
+      return;
+    }
+    if(data.status==='active'){
+      if(data.sessionId!==sessionId){clearResults();sessionId=data.sessionId;}
+      renderItems(data.items);showingResults=data.items.length>0;
+      lastResultsAt=new Date().toLocaleTimeString('zh-CN',{hour12:false});
+    }else{
+      sessionId=null;showingResults=false;
+      clearResults(data.status==='idle'?'当前没有 AI 会话。':'识别结果暂不可用。',data.status==='idle'?'当前没有 AI 会话。':'AI 回答暂不可用。');
+    }
+    element('transcript-updated').textContent='最后更新：'+new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  }
+  async function refresh(){
+    clearTimeout(timer);
+    if(!pageActive||document.hidden||inFlight)return;
+    const current=generation,controller=new AbortController();inFlight=controller;
+    element('transcript-refresh').disabled=true;
+    const timeout=setTimeout(()=>controller.abort(),5000);
+    try{
+      const response=await fetch('/transcript',{cache:'no-store',signal:controller.signal});
+      if(!response.ok)throw Error('transcript_http_error');
+      const data=await response.json();
+      if(current!==generation||!pageActive||document.hidden)return;
+      renderTranscript(data);
+    }catch(_){
+      if(current!==generation||!pageActive||document.hidden)return;
+      sessionId=null;showingResults=false;clearResults('识别结果暂不可用，正在重试。','AI 回答暂不可用，正在重试。');
+      element('transcript-status').textContent='获取失败，已清除旧结果；约 2 秒后自动重试，也可手动刷新。';
+      element('transcript-provider').textContent='识别服务：暂不可用';
+      element('transcript-updated').textContent='最后更新：本次获取失败';
+    }finally{
+      clearTimeout(timeout);if(inFlight===controller)inFlight=null;
+      element('transcript-refresh').disabled=false;
+      if(pageActive&&!document.hidden)timer=setTimeout(refresh,2000);
+    }
+  }
+  function pause(){
+    ++generation;clearTimeout(timer);if(inFlight)inFlight.abort();
+    element('transcript-status').textContent=showingResults?'已暂停刷新，下方为暂停前已显示的结果；返回页面后更新。':'页面不可见，已暂停获取识别结果。';
+  }
+  element('transcript-refresh').onclick=refresh;
+  document.addEventListener('visibilitychange',()=>{if(document.hidden)pause();else refresh();});
+  window.addEventListener('pagehide',()=>{pageActive=false;pause();});
+  window.addEventListener('pageshow',()=>{if(!pageActive){pageActive=true;refresh();}});
+  refresh();
+})();
+</script>
+<script src="/agora.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+AgoraRTC.setLogLevel(3);
+let active=null,busy=0;
+function buttons(){ $('start').disabled=!!active||busy>0; $('stop').disabled=!active; }
+function playbackStatus(session){
+  if(active!==session)return;
+  $('resume-playback').hidden=!session.playbackBlocked;
+  $('state').textContent=session.playbackBlocked?
+    '浏览器阻止了声音播放，请点击“恢复耳机播放”；电平跳动不代表耳机已出声':
+    session.track?'已订阅机器人音频，请确认耳机中是否有声音':'已连接，等待 StackChan 麦克风音频';
+}
+// Verified against pinned Agora4.24.10 and its public API reference:
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/iagorartc.html#onautoplayfailed
+// play() returns void, so successful subscription is not proof of audible output.
+AgoraRTC.onAutoplayFailed=()=>{
+  const session=active;if(!session||!session.track||session.closing)return;
+  session.playbackBlocked=true;playbackStatus(session);
+};
+$('resume-playback').onclick=()=>{
+  const session=active;if(!session||!session.track||!session.playbackBlocked)return;
+  session.playbackBlocked=false;playbackStatus(session);
+  try{
+    // Run synchronously inside this click, preserving the browser user gesture.
+    AgoraRTC.resumeAudioContext();
+    session.track.play();
+  }catch(_){session.playbackBlocked=true;playbackStatus(session);}
+};
+function stopTracks(session){
+  for(const track of session.tracks){try{track.stop();}catch(_){}}
+  for(const user of session.client.remoteUsers){try{user.audioTrack?.stop();}catch(_){}}
+  session.track=null;
+  session.playbackBlocked=false;
+  $('resume-playback').hidden=true;
+}
+async function stop(message='已停止监听'){
+  const session=active;
+  if(!session)return;
+  active=null;session.closing=true;++busy;clearTimeout(session.timer);stopTracks(session);
+  $('state').textContent=message;$('source').textContent='音源：已停止';
+  $('level').value=-100;$('level-label').textContent='尚无音频';buttons();
+  try{
+    if(session.joinPromise)await session.joinPromise.catch(()=>{});
+    try{await session.client.leave();}catch(_){}
+  }finally{stopTracks(session);--busy;buttons();}
+}
+async function subscribeRobot(session,user,type){
+  if(active!==session||session.closing||type!=='audio'||String(user.uid)!=='20001'||session.subscribing)return;
+  if(session.track===user.audioTrack&&session.track)return;
+  session.subscribing=true;
+  try{
+    await session.client.subscribe(user,'audio');
+    if(active!==session||session.closing){user.audioTrack?.stop();return;}
+    const track=user.audioTrack;
+    if(!track)throw Error('机器人音轨尚未就绪');
+    if(session.track&&session.track!==track)session.track.stop();
+    session.track=track;session.tracks.add(track);
+    $('source').textContent='正在监听：StackChan 麦克风（远端 UID '+String(user.uid)+'）';
+    playbackStatus(session);track.play();
+  }catch(error){if(active===session)$('state').textContent='订阅失败：'+error.message;}
+  finally{session.subscribing=false;}
+}
+$('start').onclick=async()=>{
+  if(active||busy)return;
+  ++busy;
+  const session={client:AgoraRTC.createClient({mode:'rtc',codec:'vp8'}),tracks:new Set(),closing:false,track:null,subscribing:false,playbackBlocked:false};
+  active=session;buttons();$('state').textContent='正在连接监听…';
+  const client=session.client;
+  // Filter before subscribe: never subscribe to the AI agent (20003) or others.
+  client.on('user-published',(user,type)=>subscribeRobot(session,user,type));
+  client.on('user-unpublished',(user,type)=>{
+    if(active!==session||String(user.uid)!=='20001'||type!=='audio')return;
+    stopTracks(session);$('state').textContent='机器人暂未上传音频，等待恢复';
+  });
+  client.on('user-left',user=>{if(active===session&&String(user.uid)==='20001')stop('机器人已离开，本次监听结束');});
+  client.on('token-privilege-did-expire',()=>{if(active===session)stop('监听凭证已到期，请重新开始监听');});
+  client.on('connection-state-change',state=>{
+    if(active===session&&state==='DISCONNECTED')stop('监听连接已断开，请重新开始监听');
+  });
+  try{
+    const response=await fetch('/session',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+    const grant=await response.json();
+    if(!response.ok)throw Error(grant.error||'AI 会话不可用');
+    if(active!==session)return;
+    if(grant.uid!=='20004'||grant.robotUid!=='20001'||!Number.isInteger(grant.ttl)||grant.ttl<1||grant.ttl>300)throw Error('监听会话无效');
+    session.timer=setTimeout(()=>{if(active===session)stop('本次监听已结束，可重新点开始监听');},grant.ttl*1000);
+    session.started=performance.now();
+    session.joinPromise=client.join(grant.appId,grant.channel,grant.token,grant.uid);
+    await session.joinPromise;
+    if(active!==session){await client.leave().catch(()=>{});return;}
+    playbackStatus(session);
+    for(const user of client.remoteUsers){if(user.hasAudio)subscribeRobot(session,user,'audio');}
+  }catch(error){if(active===session)await stop('无法监听：'+error.message);}
+  finally{--busy;buttons();}
+};
+$('stop').onclick=()=>stop();
+setInterval(()=>{
+  const session=active;
+  if(!session)return;
+  const track=session.track;
+  const level=track?track.getVolumeLevel():0;
+  // Pinned Agora4.24.10 analyzer uses max(10*log10(meanSquare)+100,0)/100.
+  const db=level>0?Math.max(-100,Math.min(0,100*level-100)):-100;
+  $('level').value=db;$('level-label').textContent=track?(level>0?'约 '+db.toFixed(1):'≤ −100')+' dBFS':'等待音频';
+},200);
+setInterval(()=>{
+  const session=active;if(!session)return;
+  const stats=session.client.getRemoteAudioStats()['20001']||{};
+  const value=key=>typeof stats[key]==='number'&&Number.isFinite(stats[key])?stats[key]:'—';
+  $('stats').textContent='连接：'+session.client.connectionState+
+    '\n已监听：'+(session.started?Math.floor((performance.now()-session.started)/1000):0)+' 秒'+
+    '\n机器人接收码率：'+value('receiveBitrate')+' bit/s'+
+    '\n接收包数：'+value('receivePackets')+' · 丢包：'+value('receivePacketsLost')+
+    '\n已丢弃包数：'+value('receivePacketsDiscarded')+
+    '\n接收缓冲延迟：'+value('receiveDelay')+' ms'+
+    '\n电脑麦克风：未开启 · 电脑发送音频：无';
+},1000);
+window.addEventListener('pagehide',()=>{stop('页面已关闭');});
+</script></html>

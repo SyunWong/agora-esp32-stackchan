@@ -129,12 +129,16 @@ class Default(WorkerEntrypoint):
             return reply({'error': 'not_found'}, 404)
         assets = {'/': ('caller.html', 'text/html; charset=utf-8'),
                   '/agora.js': ('agora.js.gz', 'text/javascript; charset=utf-8'),
-                  '/stackchan.png': ('stackchan.png', 'image/png'),
+                  '/stackchan.5d1842ec5775.webp': ('stackchan.5d1842ec5775.webp', 'image/webp'),
                   '/lines.png': ('lines.png', 'image/png')}
         if request.method == 'GET' and url.path in assets:
             name, kind = assets[url.path]
             content = (Path(__file__).parent / name).read_bytes()
             headers = dict(HEADERS, **{'Content-Type': kind})
+            if url.path == '/stackchan.5d1842ec5775.webp':
+                headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            elif url.path == '/lines.png':
+                headers['Cache-Control'] = 'public, max-age=3600'
             if url.path == '/agora.js':
                 # The package is compressed to keep uploads small. Let the edge
                 # choose HTTP content encoding; precompressed Response defaults

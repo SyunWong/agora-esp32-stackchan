@@ -6,20 +6,22 @@ new developer has completed the recipe.
 ## Existing project evidence
 
 - Real local AI conversation and local two-way human audio have been observed.
-- The owner reported clear two-way audio in a real cloud/browser call.
+- The owner reported clear two-way audio on an earlier build.
 - A separate scripted trial confirmed incoming lift, spoken Answer and return
   to idle, but had no real browser RTC peer. Do not combine these into a claim
   that one continuous filmed end-to-end trial verified everything.
 - The updated caller frontend passed offline logic checks and cloud asset/API
   checks. A new real browser walkthrough of that exact UI still needs recording.
-- Head motion is currently disabled for power investigation. The current device
-  has volume 90; the public source recipe deliberately starts at the earlier 55.
+- Head motion is disabled on the device under test. On November 30 the
+  split-volume build passed flash verification and booted with companion volume
+  90. A live call is still needed to verify human-call volume 55 and whether the
+  caller hears complete speech, including when both people speak.
 - No five-minute human-active trace or long-duration stability acceptance is
   claimed. Battery percentage is approximate.
 
 ## Before a public “follow this tutorial” release
 
-- [ ] Choose the public repository URL and license for original project code.
+- [ ] Choose a license for the original project code.
 - [ ] Confirm redistribution rights for the supplied caller design and images;
       retain vendor licenses and attribution. An enhanced image is not an
       authoritative hardware reference photograph.

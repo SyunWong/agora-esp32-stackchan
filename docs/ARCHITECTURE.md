@@ -36,6 +36,9 @@ exist in the checkout, but it is not the selected application entry point.
 | Location | Purpose |
 | --- | --- |
 | `firmware/stackchan-media.patch` | Board/audio, face, touch, WebRTC and call-state adaptation |
+| `firmware/stackchan-battery.patch` | Voltage estimate, battery display and power-key handling |
+| `firmware/stackchan-call-volume.patch` | Mode-specific speaker gain and read-only startup power diagnostics |
+| `firmware/stackchan-http-experiment.patch` | Optional standby HTTP connection change applied after the audio trial patches |
 | `cloud/worker.py`, `cloud/state.py` | HTTP routing, Durable Object ownership and recovery |
 | `cloud/provider.py` | Fetch-based Agora agent adapter for the Python Worker |
 | `service/agent_profile.py` | Greeting, personality and recognition language |
@@ -74,3 +77,5 @@ The audio baseline uses shared-clock 16 kHz stereo 32-bit hardware I/O, micropho
 gain 30 dB and reference gain 18 dB. AI and human modes use different AEC profiles.
 Do not replace that path with the previously unsuccessful VOIP resampling path.
 Volume is a codec scale, not measured sound pressure or a linear loudness percentage.
+
+For the November 30 trial the robot sets the codec speaker volume before opening each media session. Human calls use 55 and AI sessions use 90. The microphone gain, reference gain and human-call echo cancellation profile match the previous build. A listening test on the trial firmware remains pending.

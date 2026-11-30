@@ -7,3 +7,10 @@ __pycache__/
 .env
 .env.*
 *.bin
+*.elf
+.venv/
+.wrangler/
+.vercel/
+node_modules/
+.DS_Store
+stackchan_session_local.h

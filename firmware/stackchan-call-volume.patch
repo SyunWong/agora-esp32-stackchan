@@ -1,0 +1,88 @@
+diff --git a/solutions/agora_demo/main/common.h b/solutions/agora_demo/main/common.h
+--- a/solutions/agora_demo/main/common.h
++++ b/solutions/agora_demo/main/common.h
+@@ -11,6 +11,7 @@
+ int start_webrtc(const char *url, const char *token);
+ void query_webrtc(void);
+ void media_sys_query(void);
++bool media_sys_set_call_volume(bool human_call);
+ bool webrtc_needs_restart(void);
+ bool webrtc_is_connected(void);
+ int stop_webrtc(void);
+diff --git a/solutions/agora_demo/main/media_sys.c b/solutions/agora_demo/main/media_sys.c
+--- a/solutions/agora_demo/main/media_sys.c
++++ b/solutions/agora_demo/main/media_sys.c
+@@ -22,15 +22,29 @@
+ // The peer already has a jitter buffer. av_render's threshold path repeatedly
+ // re-arms when fewer than three queue items remain, including normal Opus DTX.
+ #define AUDIO_PLAYOUT_THRESHOLD_MS 0
+-// The codec's default curve maps 0..100 to -50..0 dB. 55 adds 5 dB
+-// over the verified volume 45, without digitally amplifying the PCM stream.
+-#define STACKCHAN_SPEAKER_VOLUME 55
++// The codec default curve maps 0..100 to -50..0 dB.
++// Keep the companion audible and use the previous duplex-call listening level
++// when the far-end speaker and the local microphone are active together.
++#define STACKCHAN_COMPANION_VOLUME 90
++#define STACKCHAN_CALL_VOLUME 55
+ 
+ static esp_capture_handle_t capture;
+ static esp_capture_audio_src_if_t *audio_source;
+ static av_render_handle_t player;
+ static esp_capture_err_t (*source_start)(esp_capture_audio_src_if_t *);
+ static esp_codec_dev_handle_t meter_record;
++static esp_codec_dev_handle_t speaker_codec;
++
++bool media_sys_set_call_volume(bool human_call)
++{
++    const int volume = human_call ? STACKCHAN_CALL_VOLUME : STACKCHAN_COMPANION_VOLUME;
++    if (!speaker_codec || esp_codec_dev_set_out_vol(speaker_codec, volume) != ESP_CODEC_DEV_OK) {
++        ESP_LOGE(TAG, "Failed to set speaker volume=%d", volume);
++        return false;
++    }
++    ESP_LOGI(TAG, "Speaker volume=%d (%s)", volume, human_call ? "call" : "companion");
++    return true;
++}
+ 
+ #ifdef CONFIG_STACKCHAN_MEDIA_DIAGNOSTICS
+ static esp_capture_err_t (*source_read_frame)(esp_capture_audio_src_if_t *, esp_capture_stream_frame_t *);
+@@ -250,12 +264,8 @@
+         ESP_LOGE(TAG, "Failed to get audio DAC handle");
+         return NULL;
+     }
+-    if (esp_codec_dev_set_out_vol(codec_handle->codec_dev, STACKCHAN_SPEAKER_VOLUME) != ESP_CODEC_DEV_OK) {
+-        ESP_LOGE(TAG, "Failed to set speaker volume");
+-        return NULL;
+-    }
+-    ESP_LOGI(TAG, "Speaker volume=%d", STACKCHAN_SPEAKER_VOLUME);
+-    return codec_handle->codec_dev;
++    speaker_codec = codec_handle->codec_dev;
++    return media_sys_set_call_volume(false) ? speaker_codec : NULL;
+ }
+ 
+ static void fill_aec_source_cfg(esp_codec_dev_handle_t record_handle,
+diff --git a/solutions/agora_demo/main/stackchan_battery.c b/solutions/agora_demo/main/stackchan_battery.c
+--- a/solutions/agora_demo/main/stackchan_battery.c
++++ b/solutions/agora_demo/main/stackchan_battery.c
+@@ -110,6 +110,11 @@
+             key_armed = !(flags & 4) || ack_long_key();
+         }
+     }
++    if (pmic) {
++        uint8_t state1=0, state2=0, charge=0;
++        bool ok=read_bytes(pmic, 0x00, &state1, 1) && read_bytes(pmic, 0x01, &state2, 1) && read_bytes(pmic, 0x18, &charge, 1);
++        ESP_LOGI(TAG, "Read-only power diagnostic ok=%d pmu_status1=0x%02x pmu_status2=0x%02x charge_control=0x%02x",ok,state1,state2,charge);
++    }
+     sample();
+     ESP_LOGI(TAG, "Monitor=%d key=%d valid=%d battery_mv=%d current_ma=%d estimate=%d",
+              monitor != NULL, pmic != NULL, reading.valid, reading.millivolts,
+diff --git a/solutions/agora_demo/main/stackchan_interaction.c b/solutions/agora_demo/main/stackchan_interaction.c
+--- a/solutions/agora_demo/main/stackchan_interaction.c
++++ b/solutions/agora_demo/main/stackchan_interaction.c
+@@ -638,6 +638,7 @@
+     if (!current(epoch) || !network_is_connected() || ctx->media != MEDIA_NONE) return false;
+     webrtc_set_uplink_enabled(false);
+     // The previous capture must be closed before selecting the next DSP profile.
++    if (!media_sys_set_call_volume(kind == MEDIA_HUMAN)) return false;
+     stackchan_afe_set_human_call(kind == MEDIA_HUMAN);
+     ctx->media = kind;
+     int result = start_webrtc(ctx->url, ctx->token);

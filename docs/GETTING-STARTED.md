@@ -24,6 +24,10 @@ git -C esp-webrtc-solution checkout dc3ab928137916d7b214a9a8ffe52e0e81794471
 git -C esp-webrtc-solution submodule update --init --recursive
 git -C esp-webrtc-solution apply --check ../firmware/stackchan-media.patch
 git -C esp-webrtc-solution apply ../firmware/stackchan-media.patch
+git -C esp-webrtc-solution apply --check ../firmware/stackchan-battery.patch
+git -C esp-webrtc-solution apply ../firmware/stackchan-battery.patch
+git -C esp-webrtc-solution apply --check ../firmware/stackchan-call-volume.patch
+git -C esp-webrtc-solution apply ../firmware/stackchan-call-volume.patch
 cp firmware/dependencies.lock esp-webrtc-solution/solutions/agora_demo/dependencies.lock
 python3 tools/check_setup.py
 python3 tools/check_release_tools.py
@@ -32,10 +36,18 @@ python3 tools/fetch_web_sdk.py
 python3 tools/check_package.py
 ```
 
-The patch preserves the project's recorded media snapshot. It deliberately does
-not include the pending HTTP connection-reuse experiment or later volume tuning.
-The optional `firmware/stackchan-battery.patch` can be applied on top after the
-base experience works; it is not required for the two voice milestones.
+Apply the three patches in the order shown. Together they reproduce the
+application source flashed on the original robot for the November 30 audio
+trial. The battery patch adds a voltage estimate to the display. The final
+patch also reads the power-management status registers at startup and selects
+speaker volume 55 for human calls and 90 for AI. The robot booted after flashing.
+Listening tests for this particular audio change are still pending.
+
+A separate development experiment retains a healthy HTTPS connection after
+certain temporary standby-poll errors. To reproduce that working tree in a
+separate checkout, apply `firmware/stackchan-http-experiment.patch` after all
+three patches above. It also removes the startup power-register diagnostic.
+The installed audio trial used the first three patches.
 
 ## 2. Prepare your cloud configuration
 
@@ -149,6 +161,24 @@ Do not enter the Agora App Certificate in the upstream Bot Station menu. This
 application obtains short-lived media grants from the cloud service instead.
 A build writes the candidate image to `esp-webrtc-solution/solutions/agora_demo/build/`.
 That image contains device/Wi-Fi credentials: do not publish it.
+
+With the ESP-IDF environment active, run the firmware host tests from the
+recipe root after the first build has resolved managed dependencies:
+
+```sh
+(
+  set -e
+  for suite in audio_profile battery capture_cache cloud_clock motion tls_diagnostics touch_input; do
+    python3 "tools/tests/$suite/run.py"
+  done
+  python3 tools/tests/battery/display_run.py
+  python3 tools/tests/interaction/run.py
+)
+```
+
+When testing the optional HTTP experiment, add `--http-experiment` to the
+interaction test command. These tests simulate hardware and network behavior
+on the development computer. Real calls are covered in the listening checks.
 
 ## 5. Install only after verifying your device layout
 

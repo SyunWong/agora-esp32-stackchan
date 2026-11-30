@@ -1,0 +1,105 @@
+diff --git a/solutions/agora_demo/main/stackchan_battery.c b/solutions/agora_demo/main/stackchan_battery.c
+--- a/solutions/agora_demo/main/stackchan_battery.c
++++ b/solutions/agora_demo/main/stackchan_battery.c
+@@ -110,11 +110,6 @@
+             key_armed = !(flags & 4) || ack_long_key();
+         }
+     }
+-    if (pmic) {
+-        uint8_t state1=0, state2=0, charge=0;
+-        bool ok=read_bytes(pmic, 0x00, &state1, 1) && read_bytes(pmic, 0x01, &state2, 1) && read_bytes(pmic, 0x18, &charge, 1);
+-        ESP_LOGI(TAG, "Read-only power diagnostic ok=%d pmu_status1=0x%02x pmu_status2=0x%02x charge_control=0x%02x",ok,state1,state2,charge);
+-    }
+     sample();
+     ESP_LOGI(TAG, "Monitor=%d key=%d valid=%d battery_mv=%d current_ma=%d estimate=%d",
+              monitor != NULL, pmic != NULL, reading.valid, reading.millivolts,
+diff --git a/solutions/agora_demo/main/stackchan_interaction.c b/solutions/agora_demo/main/stackchan_interaction.c
+--- a/solutions/agora_demo/main/stackchan_interaction.c
++++ b/solutions/agora_demo/main/stackchan_interaction.c
+@@ -99,7 +99,7 @@
+ #endif
+ 
+ typedef struct {
+-    char data[RESPONSE_BYTES]; size_t used; bool overflow, connected;
++    char data[RESPONSE_BYTES]; size_t used; bool overflow, connected, finished, failed;
+ #ifdef CONFIG_STACKCHAN_NETWORK_DIAGNOSTICS
+     control_trace_t trace;
+ #endif
+@@ -258,6 +258,8 @@
+         set_control_nodelay(event->client);
+         if (r) r->connected = true;
+     }
++    if (r && event->event_id == HTTP_EVENT_ON_FINISH) r->finished = true;
++    if (r && (event->event_id == HTTP_EVENT_ERROR || event->event_id == HTTP_EVENT_DISCONNECTED)) r->failed = true;
+ #ifdef CONFIG_STACKCHAN_NETWORK_DIAGNOSTICS
+     if (r) {
+         switch (event->event_id) {
+@@ -293,11 +295,13 @@
+ 
+ // A provisioned HTTPS origin is used in cloud mode; HTTP remains available for
+ // the private LAN fallback. Never follow redirects with the device bearer key.
+-static control_result_t control(const char *path, const char *body, int timeout_ms)
++static control_result_t control_request(const char *path, const char *body, int timeout_ms, bool standby_poll)
+ {
+     char url[192];
+     response_t response = {0};
+     control_result_t result = {.kind = CONTROL_LOCAL, .code = "local_configuration"};
++    unsigned request_generation = atomic_load(&generation);
++    bool service_error = false;
+     bool secure = strncmp(STACKCHAN_CONTROL_URL, "https://", 8) == 0;
+     if (!secure && strncmp(STACKCHAN_CONTROL_URL, "http://", 7) != 0) return result;
+     if (secure && timeout_ms < 5000) timeout_ms = 5000;
+@@ -364,6 +368,13 @@
+             result.kind = status == 401 || status == 403 ? CONTROL_AUTH : CONTROL_HTTP;
+             result.code = control_error_code(json);
+             if (status == 409 && !strcmp(result.code, "cleanup_pending")) result.kind = CONTROL_PENDING;
++            // The relay's fixed temporary error shape, with no trailing/NUL
++            // data or duplicate/extra fields. Unknown 5xx responses still close.
++            service_error = (status == 502 || status == 503 || status == 504) &&
++                            cJSON_IsObject(json) && cJSON_GetArraySize(json) == 1 &&
++                            !strcmp(result.code, "service_unavailable") &&
++                            !memchr(response.data, '\\', response.used) &&
++                            response.used == strlen(response.data);
+         } else if (!cJSON_IsObject(json)) {
+             result.kind = CONTROL_PROTOCOL;
+             result.code = "invalid_response";
+@@ -397,10 +408,27 @@
+     ESP_LOGW(TAG, "Control diagnostic timeout_ms=%d elapsed_ms=%lld errno=%d tls=%d mbed=%d certflags=%d connected=%d",
+              timeout_ms, (long long)elapsed_ms, socket_errno, tls_error, mbed_error, cert_flags, response.connected);
+ #endif
+-    // A normal cleanup wait can reuse its healthy TLS connection. Never replay
+-    // any POST automatically; the state owner decides what happens next.
+-    if (result.kind != CONTROL_PENDING) close_control();
++    // Only a strict standby poll may retain a fully consumed, persistent
++    // connection after a known temporary service error. This preserves the
++    // existing backoff; no POST is replayed and active/cleanup errors still close.
++    bool retain_standby = false;
++    if (standby_poll && !strcmp(path, "/device/poll") && service_error &&
++        result.kind == CONTROL_HTTP && response.finished && !response.failed && !response.overflow &&
++        esp_http_client_is_complete_data_received(control_client) &&
++        esp_http_client_is_persistent_connection(control_client)) {
++        portENTER_CRITICAL(&state_lock);
++        phase_t p = atomic_load(&phase);
++        retain_standby = (p == IDLE || p == FAILED) && pending_command == COMMAND_NONE &&
++                         current(request_generation);
++        portEXIT_CRITICAL(&state_lock);
++    }
++    if (result.kind != CONTROL_PENDING && !retain_standby) close_control();
+     return result;
++}
++
++static control_result_t control(const char *path, const char *body, int timeout_ms)
++{
++    return control_request(path, body, timeout_ms, false);
+ }
+ 
+ static control_result_t ai_control(const char *action, const char *key, const char *id, int timeout_ms)
+@@ -505,7 +533,7 @@
+     standby = standby && ctx->media == MEDIA_NONE && !ctx->call_id[0] && !ctx->ai_requested &&
+               !ctx->ai_request_id[0] && !ctx->ai_session_id[0];
+     int timeout_ms = standby && !control_client && strncmp(STACKCHAN_CONTROL_URL, "https://", 8) == 0 ? 15000 : 2000;
+-    control_result_t result = control("/device/poll", body, timeout_ms);
++    control_result_t result = control_request("/device/poll", body, timeout_ms, standby);
+     bool ok = result.json && ingest_call(ctx, result.json);
+     cJSON_Delete(result.json);
+     bool idle = ctx->media == MEDIA_NONE && !ctx->call_id[0] && !ctx->ai_requested;

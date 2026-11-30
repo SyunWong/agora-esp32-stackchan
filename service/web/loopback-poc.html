@@ -1,0 +1,249 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>StackChan 通话测试</title><style>body{font:18px system-ui;max-width:700px;margin:60px auto;padding:24px;background:#f8f6f0;color:#253846}button{font:inherit;padding:12px 20px;margin:8px 8px 8px 0;border:0;border-radius:10px;background:#1d6866;color:white}button:disabled{opacity:.4}pre{white-space:pre-wrap;background:white;padding:18px;border-radius:12px;font-size:14px}</style>
+<h1>与 StackChan 通话</h1><p>真人音频互通测试 · 本次不启动 AI Agent</p>
+<p><label for="mic-device">电脑麦克风：</label><select id="mic-device"><option value="">系统默认（检查后可选择）</option></select><br><small id="active-mic">尚未开启麦克风</small></p>
+<button id="preview">检查电脑麦克风</button><button id="stop-preview" disabled>停止检查</button>
+<p><small>检查只显示本机输入电平，不加入通话、不播放或发送声音，120 秒后自动关闭。切换麦克风后请重新检查。</small></p>
+<p><small>使用 MacBook 内置麦克风时请打开屏幕；合盖时请选择外接麦克风。</small></p>
+<button id="join">连接并开启麦克风</button><button id="mute" disabled>静音</button><button id="leave" disabled>挂断</button><button id="tone" disabled>发送 2 秒测试音</button>
+<p><label for="mic-level">电脑麦克风输入：</label><meter id="mic-level" min="-100" max="0" low="-60" high="-40" optimum="-20" value="-100"></meter> <span id="mic-status">麦克风未开启</span><br><small>输入电平为估算 dBFS，越接近 0 越响；持续低于 −60 时请检查所选麦克风。静音后输入仍可能跳动。</small></p>
+<p><small>测试音发送到 StackChan，电脑不会本地播放。测试时暂时停止发送麦克风声音，结束后恢复原状态。</small></p>
+<p>本次连接：<span id="elapsed">00:00</span> · 最长 12 分钟<br><small>每 5 秒仅保存音量、码率、丢包和网络延迟等数值用于稳定性检查，不录制音频。</small></p>
+<p id="state" role="status">等待连接</p><pre id="stats">尚无音频数据</pre>
+<script src="/agora.js"></script><script>
+const $=id=>document.getElementById(id), client=AgoraRTC.createClient({mode:'rtc',codec:'vp8'});
+AgoraRTC.setLogLevel(3);
+const encoderConfig={sampleRate:16000,stereo:false,bitrate:32};
+let mic, joined=false, micPublished=false, muted=false, busy=false, callTimer;
+let callEpoch=0, leaving=null, tone=null;
+let joinedAt=null, telemetryBusy=false;
+let preview=false, previewTimer;
+function elapsedSeconds(){return joinedAt===null?0:Math.floor((performance.now()-joinedAt)/1000);}
+function updateElapsed(){const seconds=elapsedSeconds();$('elapsed').textContent=String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');}
+function syncButtons(){
+  $('join').disabled=joined||busy||!!leaving;
+  $('mute').disabled=$('tone').disabled=!joined||busy||!!leaving;
+  $('leave').disabled=(!joined&&!mic&&!preview)||!!leaving;
+  $('preview').disabled=joined||busy||!!leaving||preview;
+  $('stop-preview').disabled=joined||!!leaving||(!preview&&!mic);
+  $('mic-device').disabled=joined||busy||!!leaving;
+}
+function updateMicMeter(){
+  const level=mic?mic.getVolumeLevel():0;
+  // Pinned Agora4.24.10 analyzer: max(10*log10(meanSquare)+100,0)/100.
+  // The SDK value is logarithmic, not an amplitude percentage. At its floor
+  // we cannot distinguish silence from signals below -100dBFS.
+  const db=level>0?Math.min(0,100*level-100):-100;
+  $('mic-level').value=db;
+  const status=tone&&micPublished===false?'测试音期间，麦克风未发送':muted?'已静音，不发送麦克风声音':micPublished?'正在发送麦克风声音':preview?'仅本机检查，未发送':'未发送麦克风声音';
+  const description=db<-60?'输入很低':db<-40?'有输入，请对麦克风说话':'有明显输入';
+  $('mic-status').textContent=!mic?'麦克风未开启':(level>0?'约 '+db.toFixed(1):'≤ −100')+' dBFS · '+description+' · '+status;
+  $('active-mic').textContent=mic?'当前采集：'+(mic.getTrackLabel()||'名称不可用'):'尚未开启麦克风';
+}
+function closeMic(){if(mic){mic.stop();mic.close();mic=null;}micPublished=false;muted=false;}
+// Enumerate only after capture permission, without opening a second capture.
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/iagorartc.html#getmicrophones
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/microphoneaudiotrackinitconfig.html
+async function refreshMicrophones(track,epoch){
+  try{
+    const devices=await AgoraRTC.getMicrophones(true);
+    if(epoch!==callEpoch||mic!==track)return;
+    const selected=$('mic-device').value||track.getMediaStreamTrack().getSettings().deviceId;
+    const options=[];
+    const defaultOption=document.createElement('option');defaultOption.value='';defaultOption.textContent='系统默认';options.push(defaultOption);
+    devices.forEach((device,index)=>{const option=document.createElement('option');option.value=device.deviceId;option.textContent=device.label||'麦克风 '+(index+1);options.push(option);});
+    $('mic-device').replaceChildren(...options);
+    if(devices.some(device=>device.deviceId===selected))$('mic-device').value=selected;
+  }catch(e){/* A denied enumeration must not interrupt an already opened track. */}
+}
+async function acquireMic(epoch){
+  if(mic){refreshMicrophones(mic,epoch);return mic;}
+  const config={encoderConfig},device=$('mic-device').value;
+  if(device)config.microphoneId=device;
+  const track=await AgoraRTC.createMicrophoneAudioTrack(config);
+  if(epoch!==callEpoch){track.stop();track.close();return null;}
+  mic=track;muted=false;micPublished=false;
+  refreshMicrophones(track,epoch);
+  updateMicMeter();
+  return track;
+}
+function stopPreview(message='已停止检查，麦克风已关闭'){
+  if(joined)return;
+  ++callEpoch;clearTimeout(previewTimer);preview=false;closeMic();
+  syncButtons();updateMicMeter();$('state').textContent=message;
+}
+$('preview').onclick=async()=>{
+  if(joined||busy||leaving||preview)return;
+  busy=true;preview=true;
+  const epoch=++callEpoch;syncButtons();
+  try{
+    const track=await acquireMic(epoch);if(!track||epoch!==callEpoch)return;
+    $('state').textContent='正在本机检查，请对电脑麦克风说话；确认电平后可连接通话';
+    previewTimer=setTimeout(()=>{if(!joined&&mic===track)stopPreview('检查已满 120 秒，麦克风已自动关闭');},120000);
+  }catch(e){if(epoch===callEpoch){stopPreview();$('state').textContent='麦克风检查失败：'+e.message;}}
+  finally{busy=false;syncButtons();updateMicMeter();}
+};
+$('stop-preview').onclick=()=>{if(busy&&!preview)leave();else stopPreview();};
+$('mic-device').onchange=()=>{if(joined||busy||leaving)return;stopPreview('已选择麦克风，请点击“检查电脑麦克风”确认输入');};
+function stopTone(t){
+  if(!t||t.stopped)return;
+  t.stopped=true;
+  clearTimeout(t.timer);
+  if(t.resolve)t.resolve();
+  try{if(t.osc)t.osc.stop();}catch(e){}
+  if(t.track){t.track.stop();t.track.close();}
+  if(t.destination)t.destination.stream.getTracks().forEach(track=>track.stop());
+  if(t.context)t.context.close().catch(()=>{});
+}
+client.on('user-published',async(user,type)=>{
+  const epoch=callEpoch;
+  try{
+    await client.subscribe(user,type);
+    if(epoch!==callEpoch||leaving)return;
+    if(type==='audio'){
+      user.audioTrack.play();
+      if(!tone)$('state').textContent='已接通 StackChan，可以开始说话';
+    }
+  }catch(e){if(epoch===callEpoch&&!leaving)$('state').textContent='订阅失败：'+e.message;}
+});
+client.on('user-left',async()=>{await leave();$('state').textContent='StackChan 已离开，麦克风已关闭';});
+client.on('token-privilege-will-expire',async()=>{
+  try{const r=await fetch('/session');if(!r.ok)throw Error('会话已过期');const s=await r.json();await client.renewToken(s.token);}
+  catch(e){await leave();$('state').textContent=e.message;}
+});
+client.on('token-privilege-did-expire',()=>leave());
+async function leave(){
+  if(leaving)return leaving;
+  ++callEpoch;
+  clearTimeout(callTimer);
+  clearTimeout(previewTimer);preview=false;
+  joined=false;
+  joinedAt=null;updateElapsed();
+  micPublished=false;
+  stopTone(tone);
+  closeMic();
+  updateMicMeter();
+  leaving=client.leave();
+  syncButtons();
+  try{await leaving;}
+  finally{leaving=null;muted=false;$('mute').textContent='静音';syncButtons();$('state').textContent='已挂断';}
+}
+$('join').onclick=async()=>{
+  if(busy||leaving||joined)return;
+  busy=true;
+  clearTimeout(previewTimer);preview=false;
+  const epoch=++callEpoch;
+  syncButtons();
+  try{
+    const r=await fetch('/session');if(!r.ok)throw Error('会话不可用');
+    const s=await r.json();
+    if(epoch!==callEpoch)return;
+    const track=await acquireMic(epoch);
+    if(!track||epoch!==callEpoch)return;
+    await client.join(s.appId,s.channel,s.token,s.uid);
+    if(epoch!==callEpoch){await client.leave();return;}
+    joined=true;
+    joinedAt=performance.now();updateElapsed();
+    await client.publish(mic);
+    if(epoch!==callEpoch)return;
+    micPublished=true;
+    callTimer=setTimeout(()=>leave(),720000);
+    $('state').textContent=client.remoteUsers.some(u=>u.audioTrack)?'已接通 StackChan，可以开始说话':'麦克风已发布，等待 StackChan 音频';
+  }catch(e){await leave();$('state').textContent='连接失败：'+e.message;}
+  finally{busy=false;syncButtons();updateMicMeter();}
+};
+$('leave').onclick=leave;
+$('mute').onclick=async()=>{
+  if(!mic||busy||!joined)return;
+  const track=mic,nextMuted=!muted;
+  busy=true;syncButtons();
+  try{await track.setMuted(nextMuted);if(mic===track){muted=nextMuted;$('mute').textContent=muted?'取消静音':'静音';}}
+  catch(e){if(mic===track)$('state').textContent='切换静音失败：'+e.message;}
+  finally{busy=false;syncButtons();updateMicMeter();}
+};
+// Agora Web SDK 4.24.10 official APIs (verified 2026-11-26):
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/iagorartc.html#createcustomaudiotrack
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/customaudiotrackinitconfig.html
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/iagorartcclient.html#unpublish
+// ILocalAudioTrack has no replaceTrack API: explicitly unpublish the microphone
+// before publishing this generated track, so speech is not mixed into the test.
+$('tone').onclick=async()=>{
+  if(!joined||busy||leaving||!mic)return;
+  busy=true;
+  const epoch=callEpoch, originalMic=mic, t={stopped:false};
+  tone=t;
+  let micRemoved=false, testError=null;
+  const active=()=>joined&&epoch===callEpoch&&mic===originalMic&&!leaving;
+  syncButtons();
+  try{
+    t.context=new AudioContext();
+    await t.context.resume();
+    if(!active())return;
+    t.destination=t.context.createMediaStreamDestination();
+    t.osc=t.context.createOscillator();
+    t.osc.type='sine';t.osc.frequency.value=660;
+    const gain=t.context.createGain();gain.gain.value=0;
+    t.osc.connect(gain);gain.connect(t.destination);
+    // Deliberately never connect to context.destination or call track.play().
+    t.track=AgoraRTC.createCustomAudioTrack({mediaStreamTrack:t.destination.stream.getAudioTracks()[0],encoderConfig});
+    $('state').textContent='正在切换到测试音…';
+    await client.unpublish(originalMic);
+    micRemoved=true;micPublished=false;updateMicMeter();
+    if(!active())return;
+    await client.publish(t.track);
+    if(!active())return;
+    $('state').textContent='正在向 StackChan 发送 2 秒测试音，请听机器人扬声器';
+    const start=t.context.currentTime+0.05;
+    gain.gain.setValueAtTime(0,start);
+    gain.gain.linearRampToValueAtTime(0.08,start+0.02);
+    gain.gain.setValueAtTime(0.08,start+1.98);
+    gain.gain.linearRampToValueAtTime(0,start+2);
+    t.osc.start(start);t.osc.stop(start+2);
+    await new Promise(resolve=>{t.resolve=resolve;t.timer=setTimeout(resolve,2100);});
+  }catch(e){testError=e;}
+  finally{
+    // Stop locally first, even if network cleanup is slow or fails.
+    stopTone(t);
+    if(active()){
+      try{
+        if(t.track&&client.localTracks.includes(t.track))await client.unpublish(t.track);
+        if(active()&&micRemoved){await client.publish(originalMic);if(active())micPublished=true;}
+        if(active())$('state').textContent=testError?'测试音失败：'+testError.message:'测试音结束，已恢复麦克风'+(muted?'静音状态':'发送');
+      }catch(e){await leave();$('state').textContent='恢复麦克风失败，已挂断：'+e.message;}
+    }
+    if(tone===t)tone=null;
+    busy=false;syncButtons();updateMicMeter();
+  }
+};
+setInterval(updateMicMeter,200);
+setInterval(()=>{
+  updateElapsed();
+  if(!joined)return;
+  const local=client.getLocalAudioStats(),remote=client.getRemoteAudioStats();
+  $('stats').textContent=JSON.stringify({connection:client.connectionState,source:tone?'diagnostic-tone':muted?'muted':'microphone',local,remote},null,2);
+},1000);
+// Numeric allowlist from the official 4.24.10 LocalAudioTrackStats and
+// RemoteAudioTrackStats references. SDK receiveDelay is not a measured acoustic
+// mouth-to-ear latency; transportDelay only covers network transmission.
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/localaudiotrackstats.html
+// https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/remoteaudiotrackstats.html
+setInterval(async()=>{
+  if(!mic||telemetryBusy)return;
+  const local=joined?client.getLocalAudioStats():{},remote=joined?(Object.values(client.getRemoteAudioStats())[0]||{}):{};
+  const row={connection:client.connectionState,elapsed_seconds:elapsedSeconds(),
+    mic_published:Number(micPublished),muted:Number(muted),tone_active:Number(!!tone)};
+  const put=(name,value)=>{if(typeof value==='number'&&Number.isFinite(value)&&value>=0)row[name]=value;};
+  put('mic_level',mic?mic.getVolumeLevel():0);
+  for(const [name,key] of Object.entries({local_send_bitrate:'sendBitrate',local_send_packets:'sendPackets',
+    local_lost_packets:'sendPacketsLost',local_loss_rate:'currentPacketLossRate',local_rtt_ms:'sendRttMs',local_jitter_ms:'sendJitterMs'}))put(name,local[key]);
+  for(const [name,key] of Object.entries({remote_receive_bitrate:'receiveBitrate',remote_receive_packets:'receivePackets',
+    remote_lost_packets:'receivePacketsLost',remote_discarded_packets:'receivePacketsDiscarded',remote_loss_rate:'packetLossRate',
+    remote_transport_delay_ms:'transportDelay',remote_receive_delay_ms:'receiveDelay',
+    remote_total_duration_seconds:'totalDuration',remote_freeze_seconds:'totalFreezeTime'}))put(name,remote[key]);
+  telemetryBusy=true;
+  try{await fetch('/telemetry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(row),signal:AbortSignal.timeout(3000)});}
+  catch(e){/* Diagnostics must never interrupt the call. */}
+  finally{telemetryBusy=false;}
+},5000);
+window.addEventListener('pagehide',()=>{++callEpoch;joined=false;preview=false;clearTimeout(callTimer);clearTimeout(previewTimer);stopTone(tone);closeMic();client.leave();});
+</script></html>

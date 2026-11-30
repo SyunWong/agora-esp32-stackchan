@@ -18,7 +18,7 @@ def main():
     for path in sorted((ROOT / 'service/agora_token').glob('*.py')):
         files['agora_token/' + path.name] = (path.read_bytes(), 'text/x-python')
     files['caller.html'] = ((ROOT / 'service/web/index.html').read_bytes(), 'text/plain')
-    for name in ('stackchan.png', 'lines.png'):
+    for name in ('stackchan.5d1842ec5775.webp', 'lines.png'):
         files[name] = ((ROOT / 'service/web' / name).read_bytes(), 'application/octet-stream')
     sdk = (ROOT / 'service/web/agora.js').read_bytes()
     if hashlib.sha256(sdk).hexdigest() != SDK_SHA:
